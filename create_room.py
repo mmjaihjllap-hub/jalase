@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Runs once inside GitHub Actions: opens Axon, presses «ایجاد جلسه جدید», reads the room link and
-sends it to WordPress (signed with HMAC-SHA256 so nobody else can post links).
+writes it ENCRYPTED to result/result.bin. The workflow uploads that file as an artifact and
+WordPress downloads it, so GitHub never needs to connect to the website.
 
-Environment: SESSION_ID, CALLBACK_URL, KNOL_SECRET (required);
+Environment: SESSION_ID, REQUEST_ID, KNOL_SECRET (required);
 AXON_URL, CREATE_BUTTON_TEXT, ROOM_URL_REGEX, BASE_PATHS_IGNORED, AXON_STORAGE_STATE_B64,
 HEADLESS, SHOT_DIR, TIMEOUT_SECONDS (optional).
 """
@@ -14,9 +15,9 @@ import json
 import os
 import re
 import sys
+import struct
 import tempfile
 import time
-import urllib.request
 from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
@@ -28,10 +29,10 @@ def env(name, default=""):
 
 
 SESSION_ID = env("SESSION_ID")
-CALLBACK = env("CALLBACK_URL")
+REQUEST_ID = env("REQUEST_ID")
 SECRET = env("KNOL_SECRET")
 AXON_URL = env("AXON_URL", "https://meet.axon.me/")
-BUTTON_TEXT = env("CREATE_BUTTON_TEXT", "ایجاد جلسه جدید")
+BUTTON_TEXT = env("CREATE_BUTTON_TEXT", "ایجاد جلسه جدید|جلسه جدید|ساخت جلسه|Create new meeting|New meeting|Start a meeting")
 ROOM_RE = re.compile(env("ROOM_URL_REGEX", r"^https://meet\.axon\.me/.+"))
 IGNORED = [p.strip() for p in env("BASE_PATHS_IGNORED").split(",") if p.strip()]
 HEADLESS = env("HEADLESS", "1") != "0"
@@ -82,6 +83,36 @@ def read_clipboard_link(page):
     return None
 
 
+LOOSE_JS = r"""() => {
+  const norm = s => (s || '').replace(/\u064a/g, '\u06cc').replace(/\u0643/g, '\u06a9').replace(/[\u200c\s]+/g, ' ').trim();
+  const items = [...document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]')]
+    .filter(e => e.offsetParent !== null);
+  const hit = items.find(e => { const t = norm(e.innerText || e.value || e.getAttribute('aria-label'));
+    return t.length < 40 && /(ایجاد|ساخت|شروع).*(جلسه|اتاق)|(جلسه|اتاق) ?(ی )?جدید/.test(t); });
+  if (hit) hit.click();
+  return !!hit;
+}"""
+
+
+def click_loose(page):
+    """Matches Persian labels despite Arabic ي/ك, half-spaces or slightly different wording."""
+    for frame in page.frames:
+        try:
+            if frame.evaluate(LOOSE_JS):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def visible_buttons(page):
+    try:
+        texts = page.eval_on_selector_all("button,a,[role=button]", "els => els.map(e => (e.innerText || e.getAttribute('aria-label') || '').trim()).filter(Boolean)")
+        return " / ".join(texts[:20])
+    except Exception:
+        return ""
+
+
 def create_meeting():
     storage_path = None
     b64 = env("AXON_STORAGE_STATE_B64")
@@ -94,6 +125,7 @@ def create_meeting():
         browser = p.chromium.launch(headless=HEADLESS)
         context = browser.new_context(
             locale="fa-IR",
+            extra_http_headers={"Accept-Language": "fa-IR,fa;q=0.9,en;q=0.6"},
             storage_state=storage_path,
             permissions=["clipboard-read", "clipboard-write", "camera", "microphone"],
         )
@@ -101,21 +133,35 @@ def create_meeting():
         page.set_default_timeout(TIMEOUT * 1000)
         try:
             page.goto(AXON_URL, wait_until="domcontentloaded")
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            labels = [t.strip() for t in BUTTON_TEXT.split("|") if t.strip()]
             clicked = False
-            for locator in (
-                page.get_by_role("button", name=BUTTON_TEXT),
-                page.get_by_role("link", name=BUTTON_TEXT),
-                page.get_by_text(BUTTON_TEXT, exact=False),
-            ):
-                try:
-                    if locator.count():
-                        locator.first.click()
-                        clicked = True
+            end_wait = time.time() + TIMEOUT
+            while time.time() < end_wait and not clicked:  # single-page apps render late: keep looking
+                for label in labels:
+                    for locator in (
+                        page.get_by_role("button", name=label),
+                        page.get_by_role("link", name=label),
+                        page.get_by_text(label, exact=False),
+                    ):
+                        try:
+                            if locator.count() and locator.first.is_visible():
+                                locator.first.click()
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+                    if clicked:
                         break
-                except Exception:
-                    continue
+                if not clicked:
+                    clicked = click_loose(page)
+                if not clicked:
+                    page.wait_for_timeout(700)
             if not clicked:
-                raise RuntimeError("دکمهٔ «%s» در صفحهٔ آکسون پیدا نشد." % BUTTON_TEXT)
+                raise RuntimeError("دکمهٔ ساخت جلسه پیدا نشد. صفحه: %s | عنوان: %s | دکمه‌ها: %s | متن: %s" % (page.url, page.title(), visible_buttons(page), " ".join((page.inner_text("body") or "").split())[:300]))
             deadline = time.time() + TIMEOUT
             link = None
             while time.time() < deadline and not link:
@@ -139,36 +185,36 @@ def create_meeting():
                 os.unlink(storage_path)
 
 
+def encrypt(plain, secret):
+    enc = hmac.new(secret, b"knol-enc", hashlib.sha256).digest()
+    mac = hmac.new(secret, b"knol-mac", hashlib.sha256).digest()
+    nonce = os.urandom(16)
+    out = bytearray()
+    for i in range(0, len(plain), 32):
+        block = hmac.new(enc, nonce + struct.pack(">I", i // 32), hashlib.sha256).digest()
+        out.extend(a ^ b for a, b in zip(plain[i:i + 32], block))
+    body = b"KNR1" + nonce + bytes(out)
+    return body + hmac.new(mac, body, hashlib.sha256).digest()
+
+
 def report(url="", meeting_id="", error=""):
-    ts = int(time.time())
-    message = "%s|%s|%s|%d" % (SESSION_ID, url, error, ts)
-    sig = hmac.new(SECRET.encode(), message.encode(), hashlib.sha256).hexdigest()
-    body = json.dumps({"session_id": int(SESSION_ID), "url": url, "meeting_id": meeting_id, "error": error, "ts": ts, "sig": sig}).encode()
-    last = None
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(CALLBACK, data=body, headers={"Content-Type": "application/json", "User-Agent": "knol-axon-action"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                print("WordPress answered", resp.status)
-                return
-        except Exception as exc:  # retry: shared hosts can be slow or briefly unavailable
-            last = exc
-            print("callback attempt %d failed: %s" % (attempt + 1, exc))
-            time.sleep(5 * (attempt + 1))
-    raise SystemExit("Could not reach WordPress: %s" % last)
+    data = {"session_id": int(SESSION_ID), "request_id": REQUEST_ID, "url": url, "meeting_id": meeting_id, "error": error, "ts": int(time.time())}
+    os.makedirs("result", exist_ok=True)
+    with open(os.path.join("result", "result.bin"), "wb") as fh:
+        fh.write(encrypt(json.dumps(data).encode(), SECRET.encode()))
 
 
 def main():
-    if not (SESSION_ID and CALLBACK and SECRET):
-        sys.exit("SESSION_ID, CALLBACK_URL and KNOL_SECRET are required.")
+    if not (SESSION_ID and REQUEST_ID and SECRET):
+        sys.exit("SESSION_ID, REQUEST_ID and the KNOL_SECRET secret are required.")
     try:
         url, mid = create_meeting()
     except Exception as exc:
-        print("creation failed:", str(exc)[:200])
-        report(error=str(exc)[:250])
+        print("creation failed:", str(exc)[:900], flush=True)
+        report(error=str(exc)[:600])
         sys.exit(1)
-    print("room created (link is not logged; it was sent to WordPress)")
     report(url=url, meeting_id=mid)
+    print("room created (the link is not logged; it is in the encrypted result)")
 
 
 if __name__ == "__main__":
