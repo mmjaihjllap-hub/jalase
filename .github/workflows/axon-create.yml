@@ -1,0 +1,51 @@
+name: Create Axon meeting
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_id:
+        description: "WordPress session ID"
+        required: true
+      request_id:
+        description: "WordPress request ID"
+        required: true
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Chromium
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+      - name: Create meeting
+        env:
+          SESSION_ID: ${{ inputs.session_id }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          KNOL_SECRET: ${{ secrets.KNOL_SECRET }}
+          AXON_STORAGE_STATE_B64: ${{ secrets.AXON_STORAGE_STATE }}
+          AXON_URL: ${{ vars.AXON_URL }}
+          CREATE_BUTTON_TEXT: ${{ vars.CREATE_BUTTON_TEXT }}
+          ROOM_URL_REGEX: ${{ vars.ROOM_URL_REGEX }}
+          BASE_PATHS_IGNORED: ${{ vars.BASE_PATHS_IGNORED }}
+        run: python create_room.py
+      - name: Upload encrypted result for WordPress
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: knol-result-${{ inputs.request_id }}
+          path: result/result.bin
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: Keep failure screenshots (only when UPLOAD_SHOTS=true)
+        if: failure() && vars.UPLOAD_SHOTS == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: shots
+          path: shots/
+          if-no-files-found: ignore
